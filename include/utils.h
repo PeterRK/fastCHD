@@ -155,7 +155,7 @@ public:
 	virtual ~FileWriter() noexcept;
 
 	FileWriter(FileWriter&& other) noexcept
-		: m_buf(std::move(other.m_buf)), m_fd(other.m_fd) {
+		: m_buf(std::move(other.m_buf)), m_off(other.m_off), m_fd(other.m_fd) {
 		other.m_fd = -1;
 	}
 	FileWriter& operator=(FileWriter&& other) noexcept {
