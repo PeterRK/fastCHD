@@ -375,7 +375,11 @@ __device__ __forceinline__ void AddBlockHits(unsigned local_hits,
 		__syncthreads();
 	}
 	if (threadIdx.x == 0) {
-		atomicAdd(global_hits, block_hits[0]);
+		if (gridDim.x == 1) {
+			*global_hits = block_hits[0];
+		} else {
+			atomicAdd(global_hits, block_hits[0]);
+		}
 	}
 }
 
@@ -737,7 +741,8 @@ Result BatchCheckAsync(const Table* table, unsigned batch, const uint8_t* keys,
 	if (batch != 0 && (keys == nullptr || hit_flags == nullptr)) {
 		return {Status::INVALID_ARGUMENT};
 	}
-	if (device_hit_count != nullptr) {
+	// A single block overwrites the count; zero batches still clear it.
+	if (device_hit_count != nullptr && (batch == 0 || batch > BLOCK_SIZE)) {
 		const auto result = CudaResult(cudaMemsetAsync(
 			device_hit_count, 0, sizeof(unsigned), stream));
 		if (!result) {
@@ -784,7 +789,8 @@ Result BatchFetchAsync(const Table* table, unsigned batch, const uint8_t* keys,
 	if (batch != 0 && (keys == nullptr || data == nullptr)) {
 		return {Status::INVALID_ARGUMENT};
 	}
-	if (device_hit_count != nullptr) {
+	// A single block overwrites the count; zero batches still clear it.
+	if (device_hit_count != nullptr && (batch == 0 || batch > BLOCK_SIZE)) {
 		const auto result = CudaResult(cudaMemsetAsync(
 			device_hit_count, 0, sizeof(unsigned), stream));
 		if (!result) {
