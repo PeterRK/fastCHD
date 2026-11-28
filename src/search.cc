@@ -118,7 +118,7 @@ static FORCE_INLINE Step3 Process3(const PackView& pack, const Step2& in, bool f
 void BatchLocate(const PackView& index, unsigned batch, const uint8_t* __restrict keys,
 				 uint8_t key_len, uint64_t* __restrict out) {
 	Pipeline<8>(batch,
-				[&index, keys, key_len](unsigned i) -> Step1 {
+				[&index, keys, key_len](size_t i) -> Step1 {
 					return Process1(index, keys+i*key_len, key_len);
 				},
 				[](const Step1& in, unsigned) -> Step2 {
@@ -164,7 +164,7 @@ unsigned BatchFetch(const PackView& pack, const uint8_t* __restrict dft_val, uns
 	}
 	unsigned hit = 0;
 	Pipeline<6>(batch,
-				[&pack, keys](unsigned i) -> Step1 {
+				[&pack, keys](size_t i) -> Step1 {
 					auto key = keys+i*pack.key_len;
 					return Process1(pack, key);
 				},
@@ -174,11 +174,12 @@ unsigned BatchFetch(const PackView& pack, const uint8_t* __restrict dft_val, uns
 				[&pack](const Step2& in, unsigned) -> Step3 {
 					return Process3(pack, in, true);
 				},
-				[&pack, &hit, keys, data, dft_val, &miss](const Step3& in, unsigned i) {
+				[&pack, &hit, keys, data, dft_val, &miss](const Step3& in, size_t i) {
 					auto key = keys + i*pack.key_len;
 					auto out = data + i*pack.val_len;
-					auto src = in.line + pack.key_len;
+					const uint8_t* src;
 					if (LIKELY(in.line != nullptr) && Equal(key, in.line, pack.key_len)) {
+						src = in.line + pack.key_len;
 						hit++;
 					} else if (dft_val != nullptr) {
 						src = dft_val;
@@ -268,7 +269,7 @@ unsigned BatchFetch(const PackView& base, const PackView& patch, const uint8_t* 
 
 	unsigned hit = 0;
 	Pipeline<3>(batch,
-			[&patch, keys](unsigned i) -> Step1 {
+			[&patch, keys](size_t i) -> Step1 {
 				auto key = keys+i*patch.key_len;
 				return Process1(patch, key);
 			},
@@ -278,7 +279,7 @@ unsigned BatchFetch(const PackView& base, const PackView& patch, const uint8_t* 
 			[&patch](const Step2& in, unsigned) -> Step3 {
 				return Process3(patch, in, true);
 			},
-			[&base, &patch, keys](const Step3& in, unsigned i) -> Step4 {
+			[&base, &patch, keys](const Step3& in, size_t i) -> Step4 {
 				auto key = keys + i*base.key_len;
 				if (LIKELY(in.line != nullptr) && Equal(key, in.line, patch.key_len)) {
 					return {in.line + patch.key_len, Step1{}};
@@ -300,7 +301,7 @@ unsigned BatchFetch(const PackView& base, const PackView& patch, const uint8_t* 
 					return {nullptr, Process3(base, in.s, true)};
 				}
 			},
-			[&base, &hit, keys, data, dft_val, &miss](const Step6& in, unsigned i) {
+			[&base, &hit, keys, data, dft_val, &miss](const Step6& in, size_t i) {
 				auto key = keys + i*base.key_len;
 				auto out = data + i*base.val_len;
 				auto src = in.v;

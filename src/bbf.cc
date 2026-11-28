@@ -99,7 +99,7 @@ unsigned BloomFilter::batch_test(unsigned batch, unsigned key_len,
 	auto space = reinterpret_cast<const uint64_t*>(m_mem.addr()+sizeof(uint64_t));
 	unsigned hit = 0;
 	Pipeline<15>(batch,
-			[this, space, &keys, key_len](unsigned i)->Step {
+			[this, space, &keys, key_len](size_t i)->Step {
 				auto s = Calc(m_block, keys+i*key_len, key_len);
 				PrefetchForNext(&space[s.blk]);
 				return s;
@@ -116,7 +116,7 @@ void BloomFilter::batch_set(unsigned batch, unsigned key_len, const uint8_t* key
 	auto space = reinterpret_cast<uint64_t*>(m_mem.addr()+sizeof(uint64_t));
 	auto& item = *reinterpret_cast<uint64_t*>(m_mem.addr());
 	Pipeline<15>(batch,
-			[this, space, &keys, key_len](unsigned i)->Step {
+			[this, space, &keys, key_len](size_t i)->Step {
 				auto s = Calc(m_block, keys+i*key_len, key_len);
 				PrefetchForNext(&space[s.blk]);
 				return s;
