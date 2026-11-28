@@ -362,105 +362,84 @@ static FORCE_INLINE SizeT Counting(V96 ids[], SizeT total, const Slot& slot, boo
 	return max;
 }
 
-struct L1Mark {
-	uint32_t val;
-	uint32_t idx;
-};
-
-static NOINLINE uint32_t L1SortMarking(V96 ids[], uint32_t total, L1Mark table[], uint32_t tbsz,
-																			 const Divisor<uint64_t>& l1bd) {
-	for (uint32_t i = 0; i < tbsz; i++) {
-		table[i] = {0, i};
+// Assign bucket ranges in decreasing size order, breaking ties by decreasing bucket ID.
+static void L1SortReorder(uint32_t max, uint32_t n, uint32_t starts[],
+						  uint32_t ends[], uint32_t sorted[]) {
+	struct Group {
+		uint32_t rank = 0;
+		uint32_t offset = 0;
+	};
+	std::vector<Group> groups(max + 1U);
+	for (uint32_t i = 0; i < n; ++i) {
+		++groups[starts[i]].rank;
 	}
-	return Counting(ids, total,
-					[l1bd, table](const V96& id)->uint32_t& {
-						return table[SkewMap(L1Hash(id), l1bd)].val;
-					});
+
+	// Convert the histogram to the first bucket rank and the first ID offset of each size.
+	uint32_t rank = 0;
+	uint32_t offset = 0;
+	for (uint32_t size = max + 1U; size-- > 0;) {
+		auto& group = groups[size];
+		const uint32_t count = group.rank;
+		group = {rank, offset};
+		rank += count;
+		offset += size * count;
+	}
+
+	for (uint32_t i = n; i-- > 0;) {
+		const uint32_t size = starts[i];
+		auto& group = groups[size];
+		starts[i] = group.offset;
+		group.offset += size;
+		if (ends != nullptr) {
+			ends[i] = group.offset;
+			sorted[group.rank++] = i;
+		}
+	}
 }
 
-struct L1Order {
-	L1Mark* range;
-	L1Mark* sorted;
-};
-
-static NOINLINE L1Order L1SortReorder(uint32_t max, unsigned n, L1Mark table[], L1Mark temp[]) {
-	Assert(n > 0);
-	uint32_t memo[256];
-	for (unsigned sft = 0; sft < 32U && (1U<<sft) <= max; sft += 8) {
-		memset(memo, 0, sizeof(memo));
-		for (uint32_t i = 0; i < n; i++) {
-			memo[(table[i].val >> sft) & 0xffU]++;
-		}
-		uint32_t off = 0;
-		for (auto& m : memo) {
-			auto next = off + m;
-			m = off;
-			off = next;
-		}
-		for (uint32_t i = 0; i < n; i++) {
-			auto j = memo[(table[i].val >> sft) & 0xffU]++;
-			temp[j] = table[i];
-		}
-		std::swap(table, temp);
-	}
-
-	uint32_t off = 0;
-	for (int64_t i = n - 1; i >= 0; i--) {
-		auto cnt = table[i].val;
-		auto& rg = temp[table[i].idx];
-		rg.idx = off;
-		off += cnt;
-		rg.val = off;
-	}
-	return {temp, table};
-}
-
-static NOINLINE void L1SortShuffle(V96 ids[], uint32_t l1sz, const Divisor<uint64_t>& l1bd, L1Mark range[]) {
+static NOINLINE void L1SortShuffle(V96 ids[], uint32_t l1sz, const Divisor<uint64_t>& l1bd,
+								  uint32_t starts[], const uint32_t ends[]) {
 	Shuffle(ids, l1sz,
 			[l1bd](const V96& id)->uint32_t {
 				return SkewMap(L1Hash(id), l1bd);
 			},
-			[range](uint32_t i)->uint32_t& {
-				return range[i].idx;
+			[starts](uint32_t i)->uint32_t& {
+				return starts[i];
 			},
-			[range](uint32_t i)->uint32_t {
-				return range[i].val;
+			[ends](uint32_t i)->uint32_t {
+				return ends[i];
 			},
 			false);
 }
 
-static FORCE_INLINE uint32_t L1BucketAt(const L1Mark sorted[], uint32_t l1sz, uint32_t rank) {
-	return sorted[l1sz-rank-1U].idx;
-}
-
-static void L1SortShuffleRange(V96 ids[], const Divisor<uint64_t>& l1bd, L1Mark range[],
-							  const L1Mark sorted[], uint32_t l1sz,
+static void L1SortShuffleRange(V96 ids[], const Divisor<uint64_t>& l1bd,
+							  uint32_t starts[], const uint32_t ends[], const uint32_t sorted[],
 							  uint32_t rank_begin, uint32_t rank_end) {
 	ShuffleInOrder(ids, rank_end-rank_begin,
 				   [l1bd](const V96& id)->uint32_t {
 					   return SkewMap(L1Hash(id), l1bd);
 				   },
-				   [range](uint32_t i)->uint32_t& {
-					   return range[i].idx;
+				   [starts](uint32_t i)->uint32_t& {
+					   return starts[i];
 				   },
-				   [range](uint32_t i)->uint32_t {
-					   return range[i].val;
+				   [ends](uint32_t i)->uint32_t {
+					   return ends[i];
 				   },
-				   [sorted, l1sz, rank_begin](uint32_t rank) {
-					   return L1BucketAt(sorted, l1sz, rank_begin+rank);
+				   [sorted, rank_begin](uint32_t rank) {
+					   return sorted[rank_begin+rank];
 				   },
 				   false);
 }
 
-static void L1SortLocalize(V96 ids[], const Divisor<uint64_t>& l1bd, L1Mark range[],
-						  const L1Mark sorted[], uint32_t l1sz,
+static void L1SortLocalize(V96 ids[], const Divisor<uint64_t>& l1bd,
+						  uint32_t starts[], const uint32_t ends[], const uint32_t sorted[],
 						  uint32_t rank_begin, uint32_t rank_end,
 						  uint32_t begin, uint32_t end) {
 	// First partition by final destination using sequential scans, then keep the
 	// exact cyclic shuffle inside a cache-sized range.
 	static constexpr uint32_t TILE_ITEMS = 1U << 16U;
 	if (end-begin <= TILE_ITEMS || rank_end-rank_begin <= 1U) {
-		L1SortShuffleRange(ids, l1bd, range, sorted, l1sz, rank_begin, rank_end);
+		L1SortShuffleRange(ids, l1bd, starts, ends, sorted, rank_begin, rank_end);
 		return;
 	}
 
@@ -469,62 +448,60 @@ static void L1SortLocalize(V96 ids[], const Divisor<uint64_t>& l1bd, L1Mark rang
 	uint32_t high = rank_end;
 	while (low < high) {
 		const uint32_t mid = low + (high-low)/2U;
-		const auto bucket = L1BucketAt(sorted, l1sz, mid);
-		if (range[bucket].idx < midpoint) {
+		const auto bucket = sorted[mid];
+		if (starts[bucket] < midpoint) {
 			low = mid+1U;
 		} else {
 			high = mid;
 		}
 	}
 	const uint32_t rank_mid = std::min(low, rank_end-1U);
-	const auto right_bucket = L1BucketAt(sorted, l1sz, rank_mid);
-	const uint32_t split = range[right_bucket].idx;
+	const auto right_bucket = sorted[rank_mid];
+	const uint32_t split = starts[right_bucket];
 	Assert(split > begin && split < end);
 
-	auto cut = std::partition(ids+begin, ids+end, [l1bd, range, split](const V96& id) {
+	auto cut = std::partition(ids+begin, ids+end, [l1bd, starts, split](const V96& id) {
 		const auto bucket = SkewMap(L1Hash(id), l1bd);
-		return range[bucket].idx < split;
+		return starts[bucket] < split;
 	});
 	Assert(cut == ids+split);
 
-	L1SortLocalize(ids, l1bd, range, sorted, l1sz, rank_begin, rank_mid, begin, split);
-	L1SortLocalize(ids, l1bd, range, sorted, l1sz, rank_mid, rank_end, split, end);
+	L1SortLocalize(ids, l1bd, starts, ends, sorted, rank_begin, rank_mid, begin, split);
+	L1SortLocalize(ids, l1bd, starts, ends, sorted, rank_mid, rank_end, split, end);
 }
 
 static NOINLINE void L1SortShuffleLocalized(V96 ids[], uint32_t total, uint32_t l1sz,
 											const Divisor<uint64_t>& l1bd,
-											L1Mark range[], const L1Mark sorted[]) {
+											uint32_t starts[], const uint32_t ends[], const uint32_t sorted[]) {
 	// Small inputs are already cache-friendly and do not repay an extra pass.
 	static constexpr uint32_t LOCALIZE_MIN_ITEMS = 1U << 18U;
 	if (total < LOCALIZE_MIN_ITEMS) {
-		L1SortShuffle(ids, l1sz, l1bd, range);
+		L1SortShuffle(ids, l1sz, l1bd, starts, ends);
 		return;
 	}
-	L1SortLocalize(ids, l1bd, range, sorted, l1sz, 0, l1sz, 0, total);
-}
-
-static NOINLINE void L1SortShuffle(V96 ids[], V96 shadow[], uint32_t total,
-																	 const Divisor<uint64_t>& l1bd, L1Mark range[]) {
-	Shuffle(ids, shadow, total,
-			[l1bd, range](const V96& id)->uint32_t& {
-				return range[SkewMap(L1Hash(id), l1bd)].idx;
-			});
+	L1SortLocalize(ids, l1bd, starts, ends, sorted, 0, l1sz, 0, total);
 }
 
 static V96* L1Sort(V96 ids[], V96 shadow[], uint32_t total,
 									 uint32_t l1sz, const Divisor<uint64_t>& l1bd) {
-	ALLOC_MEM_BLOCK(mem, ((size_t)l1sz) * sizeof(L1Mark) * 2)
-	auto table = (L1Mark*)mem.addr();
-
-	auto max = L1SortMarking(ids, total, table, l1sz, l1bd);
+	// Shadow scatter only needs the next write position of each bucket.
+	ALLOC_MEM_BLOCK(mem, size_t(l1sz) * sizeof(uint32_t) * (shadow ? 1U : 3U))
+	auto starts = reinterpret_cast<uint32_t*>(mem.addr());
+	std::fill_n(starts, l1sz, 0U);
+	auto slot = [l1bd, starts](const V96& id) -> uint32_t& {
+		return starts[SkewMap(L1Hash(id), l1bd)];
+	};
+	const auto max = Counting(ids, total, slot);
 	if (max > std::min(l1sz+16U, (uint32_t)UINT16_MAX)) {
 		return nullptr;
 	}
-	auto order = L1SortReorder(max, l1sz, table, table+l1sz);
+	auto ends = shadow ? nullptr : starts + l1sz;
+	auto sorted = shadow ? nullptr : ends + l1sz;
+	L1SortReorder(max, l1sz, starts, ends, sorted);
 	if (shadow == nullptr) {
-		L1SortShuffleLocalized(ids, total, l1sz, l1bd, order.range, order.sorted);
+		L1SortShuffleLocalized(ids, total, l1sz, l1bd, starts, ends, sorted);
 	} else {
-		L1SortShuffle(ids, shadow, total, l1bd, order.range);
+		Shuffle(ids, shadow, total, slot);
 	}
 	return shadow == nullptr? ids : shadow;
 }
