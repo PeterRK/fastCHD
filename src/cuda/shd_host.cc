@@ -231,8 +231,8 @@ unsigned RunBatch(ImplT* impl, unsigned batch, const uint8_t* keys, unsigned key
 		: OP == Operation::CHECK ? sizeof(bool) : value_length + sizeof(unsigned));
 	const unsigned chunk = static_cast<unsigned>(std::min<size_t>(PIPELINE_CHUNK,
 		std::max<size_t>(256U, PIPELINE_BYTES / width)));
-	const unsigned lanes = batch >= 2U * chunk ? 2U : 1U;
-	const unsigned capacity = lanes == 1 ? batch : chunk;
+	const unsigned lanes = batch >= chunk ? 2U : 1U;
+	const unsigned capacity = lanes == 1 ? batch : std::min(chunk, batch / 2U + batch % 2U);
 	detail::Result result;
 	if (lanes == 2) {
 		if (impl->auxiliary_stream == nullptr) {

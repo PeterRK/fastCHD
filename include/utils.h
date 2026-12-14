@@ -265,7 +265,10 @@ public:
 			t = m;
 		}
 #endif
-		return (m_fac * (DoubleWord)m + t) >> (BITWIDTH + m_sft);
+		// Apply the correction before extracting the high half to preserve the carry.
+		const DoubleWord corrected = static_cast<DoubleWord>(m_fac) * m + t;
+		const Word high = static_cast<Word>(corrected >> BITWIDTH);
+		return high >> m_sft;
 #endif
 	}
 

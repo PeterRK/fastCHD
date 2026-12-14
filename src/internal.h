@@ -71,10 +71,9 @@ static FORCE_INLINE uint32_t L1Hash(const V96& id) {
 }
 static FORCE_INLINE uint64_t L2Hash(const V96& id, uint8_t sd8) {
 	const uint32_t seed = (sd8+1U) * 0xff00ffU;	//{sd8, ~sd8, sd8, ~sd8}
-	V128X tmp;
-	tmp.u.l96 = id;
-	tmp.u.h32 = seed;
-	return tmp.v.l ^ tmp.v.h;
+	const uint64_t low = (static_cast<uint64_t>(id.u[1]) << 32U) | id.u[0];
+	const uint64_t high = (static_cast<uint64_t>(seed) << 32U) | id.u[2];
+	return low ^ high;
 }
 
 static FORCE_INLINE unsigned PopCount32(uint32_t x) {
