@@ -152,10 +152,10 @@ void StoreResult(ImplT* impl, Status status,
 	}
 }
 
-template <Operation OP>
+template <Operation OP, bool DIRECT>
 detail::Result Submit(const detail::Table* table, Staging& slot, cudaStream_t stream,
 		unsigned begin, unsigned count, unsigned key_length, unsigned value_length,
-		const uint8_t* keys, const uint8_t* default_value) noexcept {
+		const uint8_t* keys, const uint8_t* default_value, void* host_output) noexcept {
 	slot.begin = begin;
 	slot.count = count;
 	slot.layout = BatchLayout<OP>(count, key_length, value_length);
@@ -185,15 +185,21 @@ detail::Result Submit(const detail::Table* table, Staging& slot, cudaStream_t st
 				output, reinterpret_cast<unsigned*>(slot.device + layout.miss_offset), counter, stream);
 		}
 	}
-	if (result) {
-		result = ToResult(cudaMemcpyAsync(slot.host + layout.output_offset,
-			slot.device + layout.output_offset, layout.total_bytes - layout.output_offset,
+	if (!result) return result;
+	size_t offset = layout.output_offset;
+	if constexpr (DIRECT) {
+		auto* values = static_cast<uint8_t*>(host_output) + static_cast<size_t>(begin) * value_length;
+		result = ToResult(cudaMemcpyAsync(values, slot.device + offset, layout.output_bytes,
 			cudaMemcpyDeviceToHost, stream));
+		if (!result) return result;
+		// Only miss indices (if any) and the counter still need staging.
+		offset = layout.miss_offset;
 	}
-	return result;
+	return ToResult(cudaMemcpyAsync(slot.host + offset, slot.device + offset,
+		layout.total_bytes - offset, cudaMemcpyDeviceToHost, stream));
 }
 
-template <Operation OP>
+template <Operation OP, bool DIRECT>
 detail::Result Collect(Staging& slot, cudaStream_t stream, unsigned value_length,
 		void* output, unsigned* misses, unsigned& hits) noexcept {
 	if (!slot.pending) return {};
@@ -216,14 +222,16 @@ detail::Result Collect(Staging& slot, cudaStream_t stream, unsigned value_length
 			hits += count;
 		}
 	}
-	const size_t width = OP == Operation::LOCATE ? sizeof(uint64_t)
-		: OP == Operation::CHECK ? sizeof(bool) : value_length;
-	std::memcpy(static_cast<uint8_t*>(output) + static_cast<size_t>(slot.begin) * width,
-		slot.host + layout.output_offset, layout.output_bytes);
+	if constexpr (!DIRECT) {
+		const size_t width = OP == Operation::LOCATE ? sizeof(uint64_t)
+			: OP == Operation::CHECK ? sizeof(bool) : value_length;
+		std::memcpy(static_cast<uint8_t*>(output) + static_cast<size_t>(slot.begin) * width,
+			slot.host + layout.output_offset, layout.output_bytes);
+	}
 	return {};
 }
 
-template <Operation OP, typename ImplT>
+template <Operation OP, bool DIRECT = false, typename ImplT>
 unsigned RunBatch(ImplT* impl, unsigned batch, const uint8_t* keys, unsigned key_length,
 		void* output, const uint8_t* default_value = nullptr, unsigned* misses = nullptr) noexcept {
 	const unsigned value_length = impl->info.value_length;
@@ -256,16 +264,16 @@ unsigned RunBatch(ImplT* impl, unsigned batch, const uint8_t* keys, unsigned key
 	unsigned lane = 0;
 	for (unsigned begin = 0; result && begin < batch; lane = (lane + 1U) % lanes) {
 		auto& slot = impl->staging[lane];
-		result = Collect<OP>(slot, streams[lane], value_length, output, misses, hits);
+		result = Collect<OP, DIRECT>(slot, streams[lane], value_length, output, misses, hits);
 		if (!result) break;
 		const unsigned count = std::min(capacity, batch - begin);
-		result = Submit<OP>(impl->table, slot, streams[lane], begin, count,
-			key_length, value_length, keys, default_value);
+		result = Submit<OP, DIRECT>(impl->table, slot, streams[lane], begin, count,
+			key_length, value_length, keys, default_value, output);
 		begin += count;
 	}
 	for (unsigned i = 0; result && i < lanes; ++i) {
 		const unsigned next = (lane + i) % lanes;
-		result = Collect<OP>(impl->staging[next], streams[next], value_length, output, misses, hits);
+		result = Collect<OP, DIRECT>(impl->staging[next], streams[next], value_length, output, misses, hits);
 	}
 	if (!result) {
 		// Even a failed submission may have queued a transfer. Drain before reuse/free.
@@ -276,6 +284,29 @@ unsigned RunBatch(ImplT* impl, unsigned batch, const uint8_t* keys, unsigned key
 	}
 	StoreResult(impl, result.status, result.cuda_error);
 	return result ? hits : 0;
+}
+
+template <Operation OP, bool DIRECT, typename ImplT>
+unsigned RunFetch(ImplT* impl, unsigned batch, const uint8_t* keys, uint8_t* data,
+		const uint8_t* default_value, unsigned* misses) noexcept {
+	if (impl == nullptr || impl->table == nullptr) {
+		return 0;
+	}
+	if (impl->info.type != PerfectHashtable::KV_INLINE) {
+		StoreResult(impl, Status::UNSUPPORTED_TYPE);
+		return 0;
+	}
+	if (batch == 0) {
+		StoreResult(impl, Status::OK);
+		return 0;
+	}
+	if (keys == nullptr || data == nullptr
+		|| (OP == Operation::FETCH && default_value == nullptr)
+		|| (OP == Operation::TRY_FETCH && (misses == nullptr || batch > static_cast<unsigned>(INT_MAX)))) {
+		StoreResult(impl, Status::INVALID_ARGUMENT);
+		return 0;
+	}
+	return RunBatch<OP, DIRECT>(impl, batch, keys, impl->info.key_length, data, default_value, misses);
 }
 
 } // namespace
@@ -394,45 +425,25 @@ unsigned PerfectHashtable::batch_check(unsigned batch, const uint8_t* keys,
 unsigned PerfectHashtable::batch_fetch(unsigned batch, const uint8_t* keys,
 									   uint8_t* data,
 									   const uint8_t* default_value) const noexcept {
-	if (m_impl == nullptr || m_impl->table == nullptr) {
-		return 0;
-	}
-	if (m_impl->info.type != KV_INLINE) {
-		StoreResult(m_impl, Status::UNSUPPORTED_TYPE);
-		return 0;
-	}
-	if (batch == 0) {
-		StoreResult(m_impl, Status::OK);
-		return 0;
-	}
-	if (keys == nullptr || data == nullptr || default_value == nullptr) {
-		StoreResult(m_impl, Status::INVALID_ARGUMENT);
-		return 0;
-	}
+	return RunFetch<Operation::FETCH, false>(m_impl, batch, keys, data, default_value, nullptr);
+}
 
-	return RunBatch<Operation::FETCH>(m_impl, batch, keys, m_impl->info.key_length, data, default_value);
+unsigned PerfectHashtable::batch_fetch(unsigned batch, const uint8_t* keys,
+									   PinnedOutput output,
+									   const uint8_t* default_value) const noexcept {
+	return RunFetch<Operation::FETCH, true>(m_impl, batch, keys, output.data, default_value, nullptr);
 }
 
 unsigned PerfectHashtable::batch_try_fetch(unsigned batch, const uint8_t* keys,
 										   uint8_t* data,
 										   unsigned* miss) const noexcept {
-	if (m_impl == nullptr || m_impl->table == nullptr) {
-		return 0;
-	}
-	if (m_impl->info.type != KV_INLINE) {
-		StoreResult(m_impl, Status::UNSUPPORTED_TYPE);
-		return 0;
-	}
-	if (batch == 0) {
-		StoreResult(m_impl, Status::OK);
-		return 0;
-	}
-	if (batch > static_cast<unsigned>(INT_MAX) || keys == nullptr
-		|| data == nullptr || miss == nullptr) {
-		StoreResult(m_impl, Status::INVALID_ARGUMENT);
-		return 0;
-	}
-	return RunBatch<Operation::TRY_FETCH>(m_impl, batch, keys, m_impl->info.key_length, data, nullptr, miss);
+	return RunFetch<Operation::TRY_FETCH, false>(m_impl, batch, keys, data, nullptr, miss);
+}
+
+unsigned PerfectHashtable::batch_try_fetch(unsigned batch, const uint8_t* keys,
+										   PinnedOutput output,
+										   unsigned* miss) const noexcept {
+	return RunFetch<Operation::TRY_FETCH, true>(m_impl, batch, keys, output.data, nullptr, miss);
 }
 
 } // namespace shd::cuda

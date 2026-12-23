@@ -30,8 +30,14 @@ enum class Status : uint8_t {
 	CUDA_ERROR
 };
 
+// Opt in to direct device-to-host copies of fetched values. The caller must
+// keep all batch * val_len() bytes in CUDA-pinned host memory until return.
+struct PinnedOutput {
+	uint8_t* data;
+};
+
 // The serialized pack is a device pointer. Batch keys, outputs, and default
-// values are host pointers staged by this wrapper. Construction inspects only
+// values are host pointers. Construction inspects only
 // the pack prefix and uploads a small descriptor; it never copies or owns the
 // pack body. Calls on one wrapper are not concurrent; use separate wrappers
 // over the same device pack for separate host threads/streams.
@@ -79,6 +85,9 @@ public:
 	unsigned batch_fetch(unsigned batch, const uint8_t* __restrict keys,
 						 uint8_t* __restrict data,
 						 const uint8_t* __restrict dft_val) const noexcept;
+	unsigned batch_fetch(unsigned batch, const uint8_t* __restrict keys,
+						 PinnedOutput output,
+						 const uint8_t* __restrict dft_val) const noexcept;
 
 	// KV_INLINE only. Hit values are written at their original batch positions;
 	// miss indices are compacted in input order. Value slots for misses and the
@@ -86,6 +95,9 @@ public:
 	// must not exceed INT_MAX in this implementation.
 	unsigned batch_try_fetch(unsigned batch, const uint8_t* __restrict keys,
 							 uint8_t* __restrict data,
+							 unsigned* __restrict miss) const noexcept;
+	unsigned batch_try_fetch(unsigned batch, const uint8_t* __restrict keys,
+							 PinnedOutput output,
 							 unsigned* __restrict miss) const noexcept;
 
 private:
