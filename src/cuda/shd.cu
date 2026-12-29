@@ -18,7 +18,7 @@
 #include <vector>
 
 #include <cub/device/device_select.cuh>
-#include <cub/iterator/counting_input_iterator.cuh>
+#include <thrust/iterator/counting_iterator.h>
 
 #include "../pack_format.h"
 
@@ -680,7 +680,7 @@ Result CreateTryFetchWorkspace(unsigned capacity, cudaStream_t stream,
 	auto error = cudaMalloc(reinterpret_cast<void**>(&workspace->miss_flags),
 		static_cast<size_t>(capacity) * sizeof(bool));
 	if (error == cudaSuccess) {
-		cub::CountingInputIterator<unsigned> indices(0);
+		thrust::counting_iterator<unsigned> indices(0);
 		error = cub::DeviceSelect::Flagged(nullptr, workspace->select_temp_bytes,
 			indices, workspace->miss_flags, static_cast<unsigned*>(nullptr),
 			static_cast<unsigned*>(nullptr), static_cast<int>(capacity), stream);
@@ -859,7 +859,7 @@ Result BatchTryFetchAsync(const Table* table, TryFetchWorkspace* workspace,
 	}
 	auto result = LaunchResult();
 	if (!result) return result;
-	cub::CountingInputIterator<unsigned> indices(0);
+	thrust::counting_iterator<unsigned> indices(0);
 	return CudaResult(cub::DeviceSelect::Flagged(
 		workspace->select_temp, workspace->select_temp_bytes, indices,
 		workspace->miss_flags, misses, miss_count, static_cast<int>(batch), stream));

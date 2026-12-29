@@ -76,12 +76,16 @@ target_compile_definitions(shd PRIVATE SHD_BUILDING_SHARED PUBLIC SHD_USING_SHAR
 target_compile_definitions(shd PRIVATE $<$<CONFIG:Release>:NDEBUG>)
 
 if (SHD_ENABLE_CUDA)
+    find_package(CUDAToolkit REQUIRED)
     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES "60;70;75;80;86;89;90" CACHE STRING
+        set(shd_cuda_architectures 75 80 86 89 90)
+        if (CUDAToolkit_VERSION VERSION_LESS 13)
+            list(PREPEND shd_cuda_architectures 60 70)
+        endif()
+        set(CMAKE_CUDA_ARCHITECTURES "${shd_cuda_architectures}" CACHE STRING
             "NVIDIA GPU architectures for the CUDA query library")
     endif()
     enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED)
 
     add_library(shd_cuda SHARED src/cuda/shd.cu src/cuda/shd_host.cc)
     shd_apply_cxx_options(shd_cuda)
