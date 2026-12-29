@@ -159,10 +159,14 @@ static FORCE_INLINE constexpr uint64_t L2Size(uint32_t item) {
 	return ((uint64_t)item)*2U | 1U;	//up to odd
 }
 
-struct BitmapSection {
-	uint32_t b32[7];
-	uint32_t step;
+union BitmapSection {
+	struct {
+		uint32_t b32[7];
+		uint32_t step;
+	};
+	uint64_t b64[4];
 };
+
 static constexpr unsigned BITMAP_SECTION_SIZE = 28U * 8U;
 static FORCE_INLINE constexpr uint32_t SectionSize(uint32_t item) {
 	return (L2Size(item) + (BITMAP_SECTION_SIZE-1)) / BITMAP_SECTION_SIZE;

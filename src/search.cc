@@ -74,16 +74,31 @@ static FORCE_INLINE Step2 Process2(const Step1& in) {
 }
 
 static FORCE_INLINE uint64_t CalcPos(const Step2& in) {
-	auto& section = in.seg->sections[in.section];
-	uint32_t cnt = section.step;	//step is the last field of section
-	auto v = (const uint64_t*)section.b32;
+	const auto& section = in.seg->sections[in.section];
+	const unsigned word = in.bit_off >> 6U;
+	// The prefix mask excludes step in the high 32 bits of b64[3].
 	const uint64_t mask = (1ULL << (in.bit_off & 63U)) - 1U;
-	switch (in.bit_off >> 6U) {
+	uint32_t cnt = section.step;
+
+	/* Equivalent switch with intentional fallthrough.
+	const auto* v = section.b64;
+	switch (word) {
 		case 3: cnt += PopCount64(*v++);
 		case 2: cnt += PopCount64(*v++);
 		case 1: cnt += PopCount64(*v++);
 		case 0: cnt += PopCount64(*v & mask);
 	}
+	return in.seg->offset + cnt;
+	*/
+
+	// Unsigned masks encourage GCC and Clang to select whole-word counts without branches.
+	const unsigned c0 = PopCount64(section.b64[0]);
+	const unsigned c1 = PopCount64(section.b64[1]);
+	const unsigned c2 = PopCount64(section.b64[2]);
+	cnt += c0 & (0U - (word >= 1));
+	cnt += c1 & (0U - (word >= 2));
+	cnt += c2 & (0U - (word >= 3));
+	cnt += PopCount64(section.b64[word] & mask);
 	return in.seg->offset + cnt;
 }
 
@@ -135,7 +150,7 @@ unsigned BatchSearch(const PackView& pack, unsigned batch, const uint8_t* const 
 		return 0;
 	}
 	unsigned hit = 0;
-	Pipeline<7>(batch,
+	Pipeline<20>(batch,
 			 [&pack, keys](unsigned i) -> Step1 {
 				 return Process1(pack, keys[i]);
 			 },
@@ -214,7 +229,7 @@ unsigned BatchSearch(const PackView& base, const PackView& patch,
 	}
 
 	unsigned hit = 0;
-	Pipeline<4>(batch,
+	Pipeline<6>(batch,
 			[&patch, keys](unsigned i) -> Step1 {
 				return Process1(patch, keys[i]);
 			},
@@ -268,7 +283,7 @@ unsigned BatchFetch(const PackView& base, const PackView& patch, const uint8_t* 
 	}
 
 	unsigned hit = 0;
-	Pipeline<3>(batch,
+	Pipeline<6>(batch,
 			[&patch, keys](size_t i) -> Step1 {
 				auto key = keys+i*patch.key_len;
 				return Process1(patch, key);
