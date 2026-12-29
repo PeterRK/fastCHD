@@ -24,10 +24,10 @@
 #include <atomic>
 #include <thread>
 #include <memory>
+#include <memory_resource>
 #include <random>
 #include <exception>
 #include <algorithm>
-#include <functional>
 #include "internal.h"
 
 namespace chd {
@@ -298,102 +298,83 @@ static FORCE_INLINE SizeT Counting(V96 ids[], SizeT total, const Slot& slot, boo
 	return max;
 }
 
-struct L1Mark {
-	uint32_t val;
-	uint32_t idx;
-};
-
-static NOINLINE uint32_t L1SortMarking(V96 ids[], uint32_t total, const Divisor<uint32_t>& l1sz, L1Mark table[]) {
-	for (uint32_t i = 0; i < l1sz.value(); i++) {
-		table[i] = {0, i};
+static void L1SortReorder(uint32_t max, uint32_t n, uint32_t starts[],
+						  uint32_t ends[], uint32_t sorted[]) {
+	struct Group {
+		uint32_t rank = 0;
+		uint32_t offset = 0;
+	};
+	std::vector<Group> groups(max + 1U);
+	for (uint32_t i = 0; i < n; ++i) {
+		++groups[starts[i]].rank;
 	}
-	return Counting(ids, total,
-					[l1sz, table](const V96& id)->uint32_t& {
-						return table[L1Hash(id) % l1sz].val;
-					});
+
+	// Convert the histogram to the first bucket rank and the first ID offset of each size.
+	uint32_t rank = 0;
+	uint32_t offset = 0;
+	for (uint32_t size = max + 1U; size-- > 0;) {
+		auto& group = groups[size];
+		const uint32_t count = group.rank;
+		group = {rank, offset};
+		rank += count;
+		offset += size * count;
+	}
+
+	for (uint32_t i = n; i-- > 0;) {
+		const uint32_t size = starts[i];
+		auto& group = groups[size];
+		starts[i] = group.offset;
+		group.offset += size;
+		if (ends != nullptr) {
+			ends[i] = group.offset;
+			sorted[group.rank++] = i;
+		}
+	}
 }
 
-struct L1Order {
-	L1Mark* range;
-	L1Mark* sorted;
-};
-
-static NOINLINE L1Order L1SortReorder(uint32_t max, unsigned n, L1Mark table[], L1Mark temp[]) {
-	Assert(n > 0);
-	uint32_t memo[256];
-	for (unsigned sft = 0; sft < 32U && (1U<<sft) <= max; sft += 8) {
-		memset(memo, 0, sizeof(memo));
-		for (uint32_t i = 0; i < n; i++) {
-			memo[(table[i].val >> sft) & 0xffU]++;
-		}
-		uint32_t off = 0;
-		for (auto& m : memo) {
-			auto next = off + m;
-			m = off;
-			off = next;
-		}
-		for (uint32_t i = 0; i < n; i++) {
-			auto j = memo[(table[i].val >> sft) & 0xffU]++;
-			temp[j] = table[i];
-		}
-		std::swap(table, temp);
-	}
-
-	uint32_t off = 0;
-	for (int64_t i = n - 1; i >= 0; i--) {
-		auto cnt = table[i].val;
-		auto& rg = temp[table[i].idx];
-		rg.idx = off;
-		off += cnt;
-		rg.val = off;
-	}
-	return {temp, table};
-}
-
-static NOINLINE void L1SortShuffle(V96 ids[], const Divisor<uint32_t>& l1sz, L1Mark range[]) {
+static NOINLINE void L1SortShuffle(V96 ids[], const Divisor<uint32_t>& l1sz,
+								  uint32_t starts[], const uint32_t ends[]) {
 	Shuffle(ids, l1sz.value(),
 			[l1sz](const V96& id)->uint32_t {
 				return L1Hash(id) % l1sz;
 			},
-			[range](uint32_t i)->uint32_t& {
-				return range[i].idx;
+			[starts](uint32_t i)->uint32_t& {
+				return starts[i];
 			},
-			[range](uint32_t i)->uint32_t {
-				return range[i].val;
+			[ends](uint32_t i)->uint32_t {
+				return ends[i];
 			},
 			false);
 }
 
-static FORCE_INLINE uint32_t L1BucketAt(const L1Mark sorted[], uint32_t l1sz, uint32_t rank) {
-	return sorted[l1sz-rank-1U].idx;
-}
-
-static void L1SortShuffleRange(V96 ids[], const Divisor<uint32_t>& l1sz, L1Mark range[],
-							  const L1Mark sorted[], uint32_t rank_begin, uint32_t rank_end) {
+static void L1SortShuffleRange(V96 ids[], const Divisor<uint32_t>& l1sz,
+							  uint32_t starts[], const uint32_t ends[], const uint32_t sorted[],
+							  uint32_t rank_begin, uint32_t rank_end) {
 	ShuffleInOrder(ids, rank_end-rank_begin,
 				   [l1sz](const V96& id)->uint32_t {
 					   return L1Hash(id) % l1sz;
 				   },
-				   [range](uint32_t i)->uint32_t& {
-					   return range[i].idx;
+				   [starts](uint32_t i)->uint32_t& {
+					   return starts[i];
 				   },
-				   [range](uint32_t i)->uint32_t {
-					   return range[i].val;
+				   [ends](uint32_t i)->uint32_t {
+					   return ends[i];
 				   },
-				   [sorted, l1sz, rank_begin](uint32_t rank) {
-					   return L1BucketAt(sorted, l1sz.value(), rank_begin+rank);
+				   [sorted, rank_begin](uint32_t rank) {
+					   return sorted[rank_begin+rank];
 				   },
 				   false);
 }
 
-static void L1SortLocalize(V96 ids[], const Divisor<uint32_t>& l1sz, L1Mark range[],
-						  const L1Mark sorted[], uint32_t rank_begin, uint32_t rank_end,
+static void L1SortLocalize(V96 ids[], const Divisor<uint32_t>& l1sz,
+						  uint32_t starts[], const uint32_t ends[], const uint32_t sorted[],
+						  uint32_t rank_begin, uint32_t rank_end,
 						  uint32_t begin, uint32_t end) {
 	// First partition by final destination using sequential scans, then keep the
 	// exact cyclic shuffle inside a cache-sized range.
 	static constexpr uint32_t TILE_ITEMS = 1U << 16U;
 	if (end-begin <= TILE_ITEMS || rank_end-rank_begin <= 1U) {
-		L1SortShuffleRange(ids, l1sz, range, sorted, rank_begin, rank_end);
+		L1SortShuffleRange(ids, l1sz, starts, ends, sorted, rank_begin, rank_end);
 		return;
 	}
 
@@ -402,59 +383,60 @@ static void L1SortLocalize(V96 ids[], const Divisor<uint32_t>& l1sz, L1Mark rang
 	uint32_t high = rank_end;
 	while (low < high) {
 		const uint32_t mid = low + (high-low)/2U;
-		const auto bucket = L1BucketAt(sorted, l1sz.value(), mid);
-		if (range[bucket].idx < midpoint) {
+		const auto bucket = sorted[mid];
+		if (starts[bucket] < midpoint) {
 			low = mid+1U;
 		} else {
 			high = mid;
 		}
 	}
 	const uint32_t rank_mid = std::min(low, rank_end-1U);
-	const auto right_bucket = L1BucketAt(sorted, l1sz.value(), rank_mid);
-	const uint32_t split = range[right_bucket].idx;
+	const auto right_bucket = sorted[rank_mid];
+	const uint32_t split = starts[right_bucket];
 	Assert(split > begin && split < end);
 
-	auto cut = std::partition(ids+begin, ids+end, [l1sz, range, split](const V96& id) {
+	auto cut = std::partition(ids+begin, ids+end, [l1sz, starts, split](const V96& id) {
 		const auto bucket = L1Hash(id) % l1sz;
-		return range[bucket].idx < split;
+		return starts[bucket] < split;
 	});
 	Assert(cut == ids+split);
 
-	L1SortLocalize(ids, l1sz, range, sorted, rank_begin, rank_mid, begin, split);
-	L1SortLocalize(ids, l1sz, range, sorted, rank_mid, rank_end, split, end);
+	L1SortLocalize(ids, l1sz, starts, ends, sorted, rank_begin, rank_mid, begin, split);
+	L1SortLocalize(ids, l1sz, starts, ends, sorted, rank_mid, rank_end, split, end);
 }
 
 static NOINLINE void L1SortShuffleLocalized(V96 ids[], uint32_t total,
 											const Divisor<uint32_t>& l1sz,
-											L1Mark range[], const L1Mark sorted[]) {
+											uint32_t starts[], const uint32_t ends[], const uint32_t sorted[]) {
 	// Small inputs are already cache-friendly and do not repay an extra pass.
 	static constexpr uint32_t LOCALIZE_MIN_ITEMS = 1U << 18U;
 	if (total < LOCALIZE_MIN_ITEMS) {
-		L1SortShuffle(ids, l1sz, range);
+		L1SortShuffle(ids, l1sz, starts, ends);
 		return;
 	}
-	L1SortLocalize(ids, l1sz, range, sorted, 0, l1sz.value(), 0, total);
-}
-
-static NOINLINE void L1SortShuffle(V96 ids[], V96 shadow[], uint32_t total,
-								   const Divisor<uint32_t>& l1sz, L1Mark range[]) {
-	Shuffle(ids, shadow, total,
-			[l1sz, range](const V96& id)->uint32_t& {
-				return range[L1Hash(id) % l1sz].idx;
-			});
+	L1SortLocalize(ids, l1sz, starts, ends, sorted, 0, l1sz.value(), 0, total);
 }
 
 static V96* L1Sort(V96 ids[], V96 shadow[], uint32_t total, const Divisor<uint32_t>& l1sz) {
-	ALLOC_MEM_BLOCK(mem, ((size_t)l1sz.value()) * sizeof(L1Mark) * 2)
-	auto max = L1SortMarking(ids, total, l1sz, (L1Mark*)mem.addr());
-	if (max > std::min(l1sz.value()+16U, (uint32_t)UINT16_MAX)) {
+	const auto n = l1sz.value();
+	// Shadow scatter only needs the next write position of each bucket.
+	ALLOC_MEM_BLOCK(mem, size_t(n) * sizeof(uint32_t) * (shadow ? 1U : 3U))
+	auto starts = reinterpret_cast<uint32_t*>(mem.addr());
+	std::fill_n(starts, n, 0U);
+	auto slot = [l1sz, starts](const V96& id) -> uint32_t& {
+		return starts[L1Hash(id) % l1sz];
+	};
+	const auto max = Counting(ids, total, slot);
+	if (max > std::min(n+16U, (uint32_t)UINT16_MAX)) {
 		return nullptr;
 	}
-	auto order = L1SortReorder(max, l1sz.value(), (L1Mark*)mem.addr(), (L1Mark*)mem.addr()+l1sz.value());
+	auto ends = shadow ? nullptr : starts + n;
+	auto sorted = shadow ? nullptr : ends + n;
+	L1SortReorder(max, n, starts, ends, sorted);
 	if (shadow == nullptr) {
-		L1SortShuffleLocalized(ids, total, l1sz, order.range, order.sorted);
+		L1SortShuffleLocalized(ids, total, l1sz, starts, ends, sorted);
 	} else {
-		L1SortShuffle(ids, shadow, total, l1sz, order.range);
+		Shuffle(ids, shadow, total, slot);
 	}
 	return shadow == nullptr? ids : shadow;
 }
@@ -545,113 +527,63 @@ static BuildStatus Build(V96 ids[], V96 shadow[], std::vector<IndexPiece>& out) 
 	return status;
 }
 
-static BuildStatus Build(V96 ids[], V96 shadow[], std::vector<size_t>& shuffle, std::vector<IndexPiece>& out) {
-	const uint32_t n = shuffle.size();
+static BuildStatus Build(V96 ids[], V96 shadow[], const std::vector<size_t>& starts,
+                         const std::vector<size_t*>& offsets, std::vector<IndexPiece>& out) {
+	const uint32_t n = offsets.size();
 	Assert(n > 1 && n <= MAX_SEGMENT);
 	const Divisor<uint16_t> l0sz(n);
 	out.clear();
 	out.resize(n);
-	for (unsigned i = 0; i < n; i++) {
-		if (shuffle[i] == 0 || shuffle[i] > UINT32_MAX) {
-			return BUILD_STATUS_BAD_INPUT;
-		}
-		out[i].size = shuffle[i];
-	}
 
 	auto spot1 = std::chrono::steady_clock::now();
+	// Convert each reader's counts to disjoint write ranges within each segment.
+	size_t off = 0;
+	for (unsigned j = 0; j < n; j++) {
+		const auto begin = off;
+		for (auto row : offsets) {
+			const auto count = row[j];
+			row[j] = off;
+			off += count;
+		}
+		const auto size = off - begin;
+		if (size == 0 || size > UINT32_MAX) {
+			return BUILD_STATUS_BAD_INPUT;
+		}
+		out[j].size = size;
+	}
+	Assert(off == starts.back());
+
 	if (shadow == nullptr) {
-		size_t off = 0;
+		auto shuffle = offsets.front();
 		auto border = std::make_unique<size_t[]>(n);
 		for (unsigned i = 0; i < n; i++) {
-			shuffle[i] = off;
-			PrefetchForFuture(&ids[off]);
-			off += out[i].size;
-			border[i] = off;
+			PrefetchForFuture(&ids[shuffle[i]]);
+			border[i] = shuffle[i] + out[i].size;
 		}
 		Shuffle(ids, n,
 				[l0sz](const V96& id)->uint16_t {
 					return L0Hash(id) % l0sz;
 				},
-				[&shuffle](uint16_t i)->size_t& {
+				[shuffle](uint16_t i)->size_t& {
 					return shuffle[i];
 				},
 				[&border](uint16_t i)->size_t {
 					return border[i];
 				});
 	} else {
-		size_t total = 0;
-		size_t min = std::numeric_limits<size_t>::max();
+		// Each row must process exactly the input range it counted during GenID.
+		std::vector<std::thread> threads;
+		threads.reserve(n);
 		for (unsigned i = 0; i < n; i++) {
-			shuffle[i] = total;
-			auto sz = out[i].size;
-			total += sz;
-			if (sz < min) {
-				min = sz;
-			}
-		}
-#ifdef NDEBUG
-		auto heads = min >> 20U;
-#else
-		auto heads = min >> 5U;
-#endif
-		if (heads <= 1) {
-			Shuffle(ids, shadow, total,
-					[l0sz, &shuffle](const V96& id)->size_t& {
-						return shuffle[L0Hash(id) % l0sz];
-					});
-		} else {	//multi-head shuffle
-			if (heads > n) {
-				heads = n;
-			}
-			struct Range {
-				size_t off;
-				size_t end;
-			};
-			std::vector<std::unique_ptr<Range[]>> ctx(heads);
-			for (unsigned i = 0; i < heads; i++) {
-				ctx[i] = std::make_unique<Range[]>(n);
-			}
-			for (unsigned j = 0; j < n; j++) {
-				const auto piece = out[j].size / heads;
-				const auto remain = out[j].size % heads;
-				size_t off = shuffle[j];
-				for (unsigned i = 0; i < heads; i++) {
-					const auto part = i<remain ? piece+1 : piece;
-					ctx[i][j] = {off, off+part};
-					off += part;
+			threads.emplace_back([ids, shadow, l0sz](size_t begin, size_t end, size_t cursor[]) {
+				for (size_t k = begin; k < end; k++) {
+					const auto j = L0Hash(ids[k]) % l0sz;
+					shadow[cursor[j]++] = ids[k];
 				}
-			}
-			std::vector<std::thread> threads;
-			threads.reserve(heads);
-			const auto piece = total / heads;
-			const auto remain = total % heads;
-			size_t off = 0;
-			for (unsigned i = 0; i < heads; i++) {
-				const auto part = i<remain ? piece+1 : piece;
-				threads.emplace_back([&ctx, shadow, l0sz](uint16_t self, V96 ids[], size_t cnt){
-					auto idx = std::make_unique<uint16_t[]>(l0sz.value());
-					for (unsigned j = 0; j < l0sz.value(); j++) {
-						idx[j] = self;
-					}
-					for (size_t i = 0; i < cnt; i++) {
-						auto p = L0Hash(ids[i]) % l0sz;
-						auto& k = idx[p];
-						for (unsigned j = 0; j < ctx.size(); j++) {
-							auto& range = ctx[k][p];
-							auto off = AddRelaxed(range.off, 1UL);
-							if (LIKELY(off < range.end)) {
-								shadow[off] = ids[i];
-								break;
-							}
-							k = (k+1) % ctx.size();
-						}
-					}
-				}, i, ids+off, part);
-				off += part;
-			}
-			for (auto& t : threads) {
-				t.join();
-			}
+			}, starts[i], starts[i+1], offsets[i]);
+		}
+		for (auto& t : threads) {
+			t.join();
 		}
 		std::swap(ids, shadow);
 	}
@@ -710,18 +642,32 @@ static BuildStatus Build(bool use_extra_mem, uint32_t seed, const DataReaders& i
 	auto spot4 = std::chrono::steady_clock::now();
 	const Divisor<uint16_t> l0sz(n);
 
+	std::vector<size_t> starts(n+1, 0);
+	for (unsigned i = 0; i < n; i++) {
+		in[i]->reset();
+		const auto count = in[i]->total();
+		if (count > total - starts[i]) {
+			return BUILD_STATUS_BAD_INPUT;
+		}
+		starts[i+1] = starts[i] + count;
+	}
+	if (starts.back() != total) {
+		return BUILD_STATUS_BAD_INPUT;
+	}
+
+	// Isolate each reader's counters on separate cache lines.
+	std::pmr::monotonic_buffer_resource pool;
+	std::vector<size_t*> temp(n);
+	for (auto& row : temp) {
+		row = static_cast<size_t*>(pool.allocate(n * sizeof(size_t), CACHE_BLOCK_SIZE));
+		std::uninitialized_value_construct_n(row, n);
+	}
+
 	std::vector<std::thread> threads;
 	threads.reserve(n);
-	std::vector<size_t> shuffle(n, 0);
-
 	std::atomic<bool> fail{false};
-	size_t off = 0;
-	for (auto& reader : in) {
-		reader->reset();
-		threads.emplace_back([seed, &fail, &shuffle, l0sz](IDataReader* reader, V96 ids[]) {
-			auto cnt = reader->total();
-			const uint32_t n = shuffle.size();
-			std::vector<size_t> temp(n, 0);
+	for (unsigned i = 0; i < n; i++) {
+		threads.emplace_back([seed, &fail, l0sz](IDataReader* reader, V96 ids[], size_t cnt, size_t counts[]) {
 			for (size_t j = 0; j < cnt; j++) {
 				auto key = reader->read(true).key;
 				if (key.ptr == nullptr || key.len == 0 || key.len > MAX_KEY_LEN) {
@@ -729,13 +675,9 @@ static BuildStatus Build(bool use_extra_mem, uint32_t seed, const DataReaders& i
 					return;
 				}
 				ids[j] = GenID(seed, key.ptr, key.len);
-				temp[L0Hash(ids[j])%l0sz]++;
+				counts[L0Hash(ids[j]) % l0sz]++;
 			}
-			for (unsigned j = 0; j < n; j++) {
-				AddRelaxed(shuffle[j], temp[j]);
-			}
-		}, reader.get(), ids+off);
-		off += reader->total();
+		}, in[i].get(), ids+starts[i], starts[i+1]-starts[i], temp[i]);
 	}
 	for (auto& t : threads) {
 		t.join();
@@ -747,7 +689,7 @@ static BuildStatus Build(bool use_extra_mem, uint32_t seed, const DataReaders& i
 	if (g_trace_build_time) {
 		Logger::Printf("gen-id: %.3fs\n", DurationS(spot4, spot5));
 	}
-	return Build(ids, shadow, shuffle, out);
+	return Build(ids, shadow, starts, temp, out);
 }
 
 static bool DumpIndex(IDataWriter& out, const Header& header, const std::vector<IndexPiece>& pieces) {
@@ -814,7 +756,7 @@ std::unique_ptr<uint8_t[]> CreateIndexView(const BasicInfo& info, uint32_t seed,
 }
 
 static BuildStatus BuildAndDump(const DataReaders& in, IDataWriter& out, const BasicInfo& info, Retry retry,
-								const std::function<BuildStatus(const PackView&, const DataReaders&, IDataWriter&)>& fill,
+								BuildStatus (*fill)(const PackView&, const DataReaders&, IDataWriter&),
 								bool force_extra_mem=false) {
 	const size_t total = SumInputSize(in);
 	if (in.empty() || in.size() > MAX_SEGMENT || total == 0) {
@@ -1078,9 +1020,7 @@ static BuildStatus BuildSet(const DataReaders& in, IDataWriter& out, Retry retry
 		return BUILD_STATUS_BAD_INPUT;
 	}
 	return BuildAndDump(in, out, {Type::KEY_SET, key_len, 0}, retry,
-						[](const PackView& index, const DataReaders& in, IDataWriter& out)->BuildStatus {
-							return FillInlineKeyValue(index, in, out);
-						}, force_extra_mem);
+						FillInlineKeyValue, force_extra_mem);
 }
 
 BuildStatus BuildSet(const DataReaders& in, IDataWriter& out, Retry retry) {
@@ -1098,9 +1038,7 @@ static BuildStatus BuildDict(const DataReaders& in, IDataWriter& out, Retry retr
 		return BUILD_STATUS_BAD_INPUT;
 	}
 	return BuildAndDump(in, out, {Type::KV_INLINE, key_len, val_len}, retry,
-					 [](const PackView& index, const DataReaders& in, IDataWriter& out)->BuildStatus {
-							 return FillInlineKeyValue(index, in, out);
-						 }, force_extra_mem);
+					 FillInlineKeyValue, force_extra_mem);
 }
 
 BuildStatus BuildDict(const DataReaders& in, IDataWriter& out, Retry retry) {
@@ -1118,9 +1056,7 @@ static BuildStatus BuildDictWithVariedValue(const DataReaders& in, IDataWriter& 
 		return BUILD_STATUS_BAD_INPUT;
 	}
 	return BuildAndDump(in, out, {Type::KV_SEPARATED, key_len, OFFSET_FIELD_SIZE}, retry,
-						[](const PackView& index, const DataReaders& in, IDataWriter& out)->BuildStatus {
-							return FillSeparatedKeyValue(index, in, out);
-						}, force_extra_mem);
+						FillSeparatedKeyValue, force_extra_mem);
 }
 
 BuildStatus BuildDictWithVariedValue(const DataReaders& in, IDataWriter& out, Retry retry) {

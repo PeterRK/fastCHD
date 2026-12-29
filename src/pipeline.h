@@ -35,9 +35,9 @@ void GenCode(unsigned depth) {
 	for (unsigned i = 1; i <= depth; i++) {
 		std::cout << ", const P" << i << "& p" << i;
 	}
-	std::cout << ") {\n\tusing S1 = std::result_of_t<P1(size_t)>;\n";
+	std::cout << ") {\n\tusing S1 = std::invoke_result_t<P1, size_t>;\n";
 	for (unsigned i = 2; i < depth; i++) {
-		std::cout << "\tusing S" << i << " = std::result_of_t<P" << i << "(S" << (i-1) << ",size_t)>;\n";
+		std::cout << "\tusing S" << i << " = std::invoke_result_t<P" << i << ", S" << (i-1) << ", size_t>;\n";
 	}
 	std::cout << "\tconstexpr unsigned M = Bubble + 1;\n"
 			  << "\tif (n < M*" << (depth-1) << ") {\n"
@@ -92,8 +92,8 @@ void GenCode(unsigned depth) {
 template <unsigned Bubble, typename P1, typename P2, typename P3>
 static inline __attribute__((always_inline)) void
 Pipeline(size_t n, const P1& p1, const P2& p2, const P3& p3) {
-	using S1 = std::result_of_t<P1(size_t)>;
-	using S2 = std::result_of_t<P2(S1,size_t)>;
+	using S1 = std::invoke_result_t<P1, size_t>;
+	using S2 = std::invoke_result_t<P2, S1, size_t>;
 	constexpr unsigned M = Bubble + 1;
 	if (n < M*2) {
 		union {
@@ -134,9 +134,9 @@ Pipeline(size_t n, const P1& p1, const P2& p2, const P3& p3) {
 template <unsigned Bubble, typename P1, typename P2, typename P3, typename P4>
 static inline __attribute__((always_inline)) void
 Pipeline(size_t n, const P1& p1, const P2& p2, const P3& p3, const P4& p4) {
-	using S1 = std::result_of_t<P1(size_t)>;
-	using S2 = std::result_of_t<P2(S1,size_t)>;
-	using S3 = std::result_of_t<P3(S2,size_t)>;
+	using S1 = std::invoke_result_t<P1, size_t>;
+	using S2 = std::invoke_result_t<P2, S1, size_t>;
+	using S3 = std::invoke_result_t<P3, S2, size_t>;
 	constexpr unsigned M = Bubble + 1;
 	if (n < M*3) {
 		union {
@@ -191,12 +191,12 @@ Pipeline(size_t n, const P1& p1, const P2& p2, const P3& p3, const P4& p4) {
 template <unsigned Bubble, typename P1, typename P2, typename P3, typename P4, typename P5, typename P6, typename P7>
 static inline __attribute__((always_inline)) void
 Pipeline(size_t n, const P1& p1, const P2& p2, const P3& p3, const P4& p4, const P5& p5, const P6& p6, const P7& p7) {
-	using S1 = std::result_of_t<P1(size_t)>;
-	using S2 = std::result_of_t<P2(S1,size_t)>;
-	using S3 = std::result_of_t<P3(S2,size_t)>;
-	using S4 = std::result_of_t<P4(S3,size_t)>;
-	using S5 = std::result_of_t<P5(S4,size_t)>;
-	using S6 = std::result_of_t<P6(S5,size_t)>;
+	using S1 = std::invoke_result_t<P1, size_t>;
+	using S2 = std::invoke_result_t<P2, S1, size_t>;
+	using S3 = std::invoke_result_t<P3, S2, size_t>;
+	using S4 = std::invoke_result_t<P4, S3, size_t>;
+	using S5 = std::invoke_result_t<P5, S4, size_t>;
+	using S6 = std::invoke_result_t<P6, S5, size_t>;
 	constexpr unsigned M = Bubble + 1;
 	if (n < M*6) {
 		union {
