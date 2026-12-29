@@ -91,13 +91,13 @@ static FORCE_INLINE uint64_t CalcPos(const Step2& in) {
 	return in.seg->offset + cnt;
 	*/
 
-	// Count unconditionally so the compiler can select the contributions without a branch.
+	// Unsigned masks encourage GCC and Clang to select whole-word counts without branches.
 	const unsigned c0 = PopCount64(section.b64[0]);
 	const unsigned c1 = PopCount64(section.b64[1]);
 	const unsigned c2 = PopCount64(section.b64[2]);
-	cnt += word >= 1 ? c0 : 0;
-	cnt += word >= 2 ? c1 : 0;
-	cnt += word >= 3 ? c2 : 0;
+	cnt += c0 & (0U - (word >= 1));
+	cnt += c1 & (0U - (word >= 2));
+	cnt += c2 & (0U - (word >= 3));
 	cnt += PopCount64(section.b64[word] & mask);
 	return in.seg->offset + cnt;
 }
@@ -112,6 +112,13 @@ uint64_t CalcPos(const PackView& index, const uint8_t* key, uint8_t key_len) {
 static_assert(CACHE_BLOCK_SIZE >= 64U && (CACHE_BLOCK_SIZE&(CACHE_BLOCK_SIZE-1)) == 0);
 
 static FORCE_INLINE Step3 Process3(const PackView& pack, const Step2& in, bool fetch_val=false) {
+	// A clear bit rules out a match before rank calculation and record prefetch.
+	const auto& section = in.seg->sections[in.section];
+	const uint64_t bit = 1ULL << (in.bit_off & 63U);
+	if ((section.b64[in.bit_off >> 6U] & bit) == 0) {
+		return {nullptr};
+	}
+
 	const auto pos = CalcPos(in);
 	Step3 out;
 	if (LIKELY(pos < pack.item)) {
@@ -132,7 +139,7 @@ static FORCE_INLINE Step3 Process3(const PackView& pack, const Step2& in, bool f
 
 void BatchLocate(const PackView& index, unsigned batch, const uint8_t* __restrict keys,
 				 uint8_t key_len, uint64_t* __restrict out) {
-	Pipeline<8>(batch,
+	Pipeline<16>(batch,
 				[&index, keys, key_len](size_t i) -> Step1 {
 					return Process1(index, keys+i*key_len, key_len);
 				},
@@ -150,7 +157,7 @@ unsigned BatchSearch(const PackView& pack, unsigned batch, const uint8_t* const 
 		return 0;
 	}
 	unsigned hit = 0;
-	Pipeline<7>(batch,
+	Pipeline<20>(batch,
 			 [&pack, keys](unsigned i) -> Step1 {
 				 return Process1(pack, keys[i]);
 			 },
@@ -229,7 +236,7 @@ unsigned BatchSearch(const PackView& base, const PackView& patch,
 	}
 
 	unsigned hit = 0;
-	Pipeline<4>(batch,
+	Pipeline<6>(batch,
 			[&patch, keys](unsigned i) -> Step1 {
 				return Process1(patch, keys[i]);
 			},
@@ -283,7 +290,7 @@ unsigned BatchFetch(const PackView& base, const PackView& patch, const uint8_t* 
 	}
 
 	unsigned hit = 0;
-	Pipeline<3>(batch,
+	Pipeline<6>(batch,
 			[&patch, keys](size_t i) -> Step1 {
 				auto key = keys+i*patch.key_len;
 				return Process1(patch, key);
