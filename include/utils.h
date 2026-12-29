@@ -183,12 +183,21 @@ private:
 #pragma pack(SHD_PACK_SIZE)
 #endif
 
+#ifndef DISABLE_SOFT_DIVIDE
+namespace detail {
+template <typename Word>
+using DoubleWidth = std::conditional_t<std::is_same_v<Word, uint8_t>, uint16_t,
+					std::conditional_t<std::is_same_v<Word, uint16_t>, uint32_t,
+					std::conditional_t<std::is_same_v<Word, uint32_t>, uint64_t, __uint128_t>>>;
+} // namespace detail
+#endif
+
 //Modified Robison
 template <typename Word>
 class DivisorMR {
 private:
-	static_assert(std::is_same<Word,uint8_t>::value || std::is_same<Word,uint16_t>::value
-				  || std::is_same<Word,uint32_t>::value || std::is_same<Word,uint64_t>::value);
+	static_assert(std::is_same_v<Word, uint8_t> || std::is_same_v<Word, uint16_t>
+				  || std::is_same_v<Word, uint32_t> || std::is_same_v<Word, uint64_t>);
 	Word m_val = 0;
 #ifndef DISABLE_SOFT_DIVIDE
 	Word m_fac = 0;
@@ -199,9 +208,7 @@ private:
 	uint8_t m_sft = 0;
 	bool m_ab = false;
 #endif
-	using DoubleWord = typename std::conditional<std::is_same<Word,uint8_t>::value, uint16_t,
-		typename std::conditional<std::is_same<Word,uint16_t>::value, uint32_t,
-		typename std::conditional<std::is_same<Word,uint32_t>::value, uint64_t, __uint128_t>::type>::type>::type;
+	using DoubleWord = detail::DoubleWidth<Word>;
 	static constexpr unsigned BITWIDTH = sizeof(Word)*8;
 #endif
 
@@ -285,15 +292,13 @@ public:
 template <typename Word>
 class DivisorLKK {
 private:
-	static_assert(std::is_same<Word, uint8_t>::value || std::is_same<Word, uint16_t>::value
-				  || std::is_same<Word, uint32_t>::value);
+	static_assert(std::is_same_v<Word, uint8_t> || std::is_same_v<Word, uint16_t>
+				  || std::is_same_v<Word, uint32_t>);
 	Word m_val = 0;
 #ifndef DISABLE_SOFT_DIVIDE
 	static constexpr unsigned BITWIDTH = sizeof(Word)*8;
-	using DoubleWord = typename std::conditional<std::is_same<Word,uint8_t>::value, uint16_t,
-		typename std::conditional<std::is_same<Word,uint16_t>::value, uint32_t, uint64_t>::type>::type;
-	using QuaterWord = typename std::conditional<std::is_same<Word,uint8_t>::value, uint32_t,
-		typename std::conditional<std::is_same<Word,uint16_t>::value, uint64_t, __uint128_t>::type>::type;
+	using DoubleWord = detail::DoubleWidth<Word>;
+	using QuadWord = detail::DoubleWidth<DoubleWord>;
 	DoubleWord m_fac = 0;
 #endif
 protected:
@@ -316,7 +321,7 @@ public:
 #ifdef DISABLE_SOFT_DIVIDE
 		return m / m_val;
 #else
-		Word q = (m * (QuaterWord)m_fac) >> (BITWIDTH * 2);
+		Word q = (m * (QuadWord)m_fac) >> (BITWIDTH * 2);
 		if (m_fac == 0) {
 			q = m;
 		}
@@ -328,27 +333,17 @@ public:
 #ifdef DISABLE_SOFT_DIVIDE
 		return m % m_val;
 #else
-		return ((QuaterWord)m_val * (DoubleWord)(m * m_fac)) >> (BITWIDTH * 2);
+		return ((QuadWord)m_val * (DoubleWord)(m * m_fac)) >> (BITWIDTH * 2);
 #endif
 	}
 };
 
 
 template <typename Word>
-struct Divisor : public DivisorLKK<Word> {
+struct Divisor : std::conditional_t<std::is_same_v<Word, uint64_t>, DivisorMR<Word>, DivisorLKK<Word>> {
 	Divisor() noexcept = default;
 	explicit Divisor(Word n) noexcept { this->_init(n); }
 	Divisor& operator=(Word n) noexcept {
-		this->_init(n);
-		return *this;
-	}
-};
-
-template <>
-struct Divisor<uint64_t> : public DivisorMR<uint64_t> {
-	Divisor() noexcept = default;
-	explicit Divisor(uint64_t n) noexcept { this->_init(n); }
-	Divisor& operator=(uint64_t n) noexcept {
 		this->_init(n);
 		return *this;
 	}

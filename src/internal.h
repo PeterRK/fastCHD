@@ -30,6 +30,11 @@
 #include "common.h"
 #include "pack_format.h"
 
+#ifndef CACHE_BLOCK_SIZE
+#define CACHE_BLOCK_SIZE 64U
+#endif
+static_assert(CACHE_BLOCK_SIZE >= 64U && (CACHE_BLOCK_SIZE&(CACHE_BLOCK_SIZE-1)) == 0);
+
 namespace shd {
 
 struct V96 {

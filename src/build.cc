@@ -24,10 +24,10 @@
 #include <atomic>
 #include <thread>
 #include <memory>
+#include <memory_resource>
 #include <random>
 #include <exception>
 #include <algorithm>
-#include <functional>
 #include "internal.h"
 
 namespace shd {
@@ -593,113 +593,63 @@ static BuildStatus Build(V96 ids[], V96 shadow[], std::vector<IndexPiece>& out) 
 	return status;
 }
 
-static BuildStatus Build(V96 ids[], V96 shadow[], std::vector<size_t>& shuffle, std::vector<IndexPiece>& out) {
-	const uint32_t n = shuffle.size();
+static BuildStatus Build(V96 ids[], V96 shadow[], const std::vector<size_t>& starts,
+                         const std::vector<size_t*>& offsets, std::vector<IndexPiece>& out) {
+	const uint32_t n = offsets.size();
 	Assert(n > 1 && n <= MAX_SEGMENT);
 	const Divisor<uint16_t> l0sz(n);
 	out.clear();
 	out.resize(n);
-	for (unsigned i = 0; i < n; i++) {
-		if (shuffle[i] == 0 || shuffle[i] > UINT32_MAX) {
-			return BUILD_STATUS_BAD_INPUT;
-		}
-		out[i].size = shuffle[i];
-	}
 
 	auto spot1 = std::chrono::steady_clock::now();
+	// Convert each reader's counts to disjoint write ranges within each segment.
+	size_t off = 0;
+	for (unsigned j = 0; j < n; j++) {
+		const auto begin = off;
+		for (auto row : offsets) {
+			const auto count = row[j];
+			row[j] = off;
+			off += count;
+		}
+		const auto size = off - begin;
+		if (size == 0 || size > UINT32_MAX) {
+			return BUILD_STATUS_BAD_INPUT;
+		}
+		out[j].size = size;
+	}
+	Assert(off == starts.back());
+
 	if (shadow == nullptr) {
-		size_t off = 0;
+		auto shuffle = offsets.front();
 		auto border = std::make_unique<size_t[]>(n);
 		for (unsigned i = 0; i < n; i++) {
-			shuffle[i] = off;
-			PrefetchForFuture(&ids[off]);
-			off += out[i].size;
-			border[i] = off;
+			PrefetchForFuture(&ids[shuffle[i]]);
+			border[i] = shuffle[i] + out[i].size;
 		}
 		Shuffle(ids, n,
 				[l0sz](const V96& id)->uint16_t {
 					return L0Hash(id) % l0sz;
 				},
-				[&shuffle](uint16_t i)->size_t& {
+				[shuffle](uint16_t i)->size_t& {
 					return shuffle[i];
 				},
 				[&border](uint16_t i)->size_t {
 					return border[i];
 				});
 	} else {
-		size_t total = 0;
-		size_t min = std::numeric_limits<size_t>::max();
+		// Each row must process exactly the input range it counted during GenID.
+		std::vector<std::thread> threads;
+		threads.reserve(n);
 		for (unsigned i = 0; i < n; i++) {
-			shuffle[i] = total;
-			auto sz = out[i].size;
-			total += sz;
-			if (sz < min) {
-				min = sz;
-			}
-		}
-#ifdef NDEBUG
-		auto heads = min >> 20U;
-#else
-		auto heads = min >> 5U;
-#endif
-		if (heads <= 1) {
-			Shuffle(ids, shadow, total,
-					[l0sz, &shuffle](const V96& id)->size_t& {
-						return shuffle[L0Hash(id) % l0sz];
-					});
-		} else {	//multi-head shuffle
-			if (heads > n) {
-				heads = n;
-			}
-			struct Range {
-				size_t off;
-				size_t end;
-			};
-			std::vector<std::unique_ptr<Range[]>> ctx(heads);
-			for (unsigned i = 0; i < heads; i++) {
-				ctx[i] = std::make_unique<Range[]>(n);
-			}
-			for (unsigned j = 0; j < n; j++) {
-				const auto piece = out[j].size / heads;
-				const auto remain = out[j].size % heads;
-				size_t off = shuffle[j];
-				for (unsigned i = 0; i < heads; i++) {
-					const auto part = i<remain ? piece+1 : piece;
-					ctx[i][j] = {off, off+part};
-					off += part;
+			threads.emplace_back([ids, shadow, l0sz](size_t begin, size_t end, size_t cursor[]) {
+				for (size_t k = begin; k < end; k++) {
+					const auto j = L0Hash(ids[k]) % l0sz;
+					shadow[cursor[j]++] = ids[k];
 				}
-			}
-			std::vector<std::thread> threads;
-			threads.reserve(heads);
-			const auto piece = total / heads;
-			const auto remain = total % heads;
-			size_t off = 0;
-			for (unsigned i = 0; i < heads; i++) {
-				const auto part = i<remain ? piece+1 : piece;
-				threads.emplace_back([&ctx, shadow, l0sz](uint16_t self, V96 ids[], size_t cnt){
-					auto idx = std::make_unique<uint16_t[]>(l0sz.value());
-					for (unsigned j = 0; j < l0sz.value(); j++) {
-						idx[j] = self;
-					}
-					for (size_t i = 0; i < cnt; i++) {
-						auto p = L0Hash(ids[i]) % l0sz;
-						auto& k = idx[p];
-						for (unsigned j = 0; j < ctx.size(); j++) {
-							auto& range = ctx[k][p];
-							auto off = AddRelaxed(range.off, size_t{1});
-							if (LIKELY(off < range.end)) {
-								shadow[off] = ids[i];
-								break;
-							}
-							k = (k+1) % ctx.size();
-						}
-					}
-				}, i, ids+off, part);
-				off += part;
-			}
-			for (auto& t : threads) {
-				t.join();
-			}
+			}, starts[i], starts[i+1], offsets[i]);
+		}
+		for (auto& t : threads) {
+			t.join();
 		}
 		std::swap(ids, shadow);
 	}
@@ -758,18 +708,32 @@ static BuildStatus Build(bool use_extra_mem, uint32_t seed, const DataReaders& i
 	auto spot4 = std::chrono::steady_clock::now();
 	const Divisor<uint16_t> l0sz(n);
 
+	std::vector<size_t> starts(n+1, 0);
+	for (unsigned i = 0; i < n; i++) {
+		in[i]->reset();
+		const auto count = in[i]->total();
+		if (count > total - starts[i]) {
+			return BUILD_STATUS_BAD_INPUT;
+		}
+		starts[i+1] = starts[i] + count;
+	}
+	if (starts.back() != total) {
+		return BUILD_STATUS_BAD_INPUT;
+	}
+
+	// Isolate each reader's counters on separate cache lines.
+	std::pmr::monotonic_buffer_resource pool;
+	std::vector<size_t*> temp(n);
+	for (auto& row : temp) {
+		row = static_cast<size_t*>(pool.allocate(n * sizeof(size_t), CACHE_BLOCK_SIZE));
+		std::uninitialized_value_construct_n(row, n);
+	}
+
 	std::vector<std::thread> threads;
 	threads.reserve(n);
-	std::vector<size_t> shuffle(n, 0);
-
 	std::atomic<bool> fail{false};
-	size_t off = 0;
-	for (auto& reader : in) {
-		reader->reset();
-		threads.emplace_back([seed, &fail, &shuffle, l0sz](IDataReader* reader, V96 ids[]) {
-			auto cnt = reader->total();
-			const uint32_t n = shuffle.size();
-			std::vector<size_t> temp(n, 0);
+	for (unsigned i = 0; i < n; i++) {
+		threads.emplace_back([seed, &fail, l0sz](IDataReader* reader, V96 ids[], size_t cnt, size_t counts[]) {
 			for (size_t j = 0; j < cnt; j++) {
 				auto key = reader->read(true).key;
 				if (key.ptr == nullptr || key.len == 0 || key.len > MAX_KEY_LEN) {
@@ -777,13 +741,9 @@ static BuildStatus Build(bool use_extra_mem, uint32_t seed, const DataReaders& i
 					return;
 				}
 				ids[j] = GenID(seed, key.ptr, key.len);
-				temp[L0Hash(ids[j])%l0sz]++;
+				counts[L0Hash(ids[j]) % l0sz]++;
 			}
-			for (unsigned j = 0; j < n; j++) {
-				AddRelaxed(shuffle[j], temp[j]);
-			}
-		}, reader.get(), ids+off);
-		off += reader->total();
+		}, in[i].get(), ids+starts[i], starts[i+1]-starts[i], temp[i]);
 	}
 	for (auto& t : threads) {
 		t.join();
@@ -795,7 +755,7 @@ static BuildStatus Build(bool use_extra_mem, uint32_t seed, const DataReaders& i
 	if (g_trace_build_time) {
 		Logger::Printf("gen-id: %.3fs\n", DurationS(spot4, spot5));
 	}
-	return Build(ids, shadow, shuffle, out);
+	return Build(ids, shadow, starts, temp, out);
 }
 
 static bool DumpIndex(IDataWriter& out, const Header& header, const std::vector<IndexPiece>& pieces) {
@@ -869,7 +829,7 @@ std::unique_ptr<uint8_t[]> CreateIndexView(const BasicInfo& info, uint32_t seed,
 }
 
 static BuildStatus BuildAndDump(const DataReaders& in, IDataWriter& out, const BasicInfo& info, Retry retry,
-								const std::function<BuildStatus(const PackView&, const DataReaders&, IDataWriter&)>& fill,
+								BuildStatus (*fill)(const PackView&, const DataReaders&, IDataWriter&),
 								bool force_extra_mem=false) {
 	const size_t total = SumInputSize(in);
 	if (in.empty() || in.size() > MAX_SEGMENT || total == 0) {
@@ -1133,9 +1093,7 @@ static BuildStatus BuildSet(const DataReaders& in, IDataWriter& out, Retry retry
 		return BUILD_STATUS_BAD_INPUT;
 	}
 	return BuildAndDump(in, out, {Type::KEY_SET, key_len, 0}, retry,
-						[](const PackView& index, const DataReaders& in, IDataWriter& out)->BuildStatus {
-							return FillInlineKeyValue(index, in, out);
-						}, force_extra_mem);
+						FillInlineKeyValue, force_extra_mem);
 }
 
 BuildStatus BuildSet(const DataReaders& in, IDataWriter& out, Retry retry) {
@@ -1153,9 +1111,7 @@ static BuildStatus BuildDict(const DataReaders& in, IDataWriter& out, Retry retr
 		return BUILD_STATUS_BAD_INPUT;
 	}
 	return BuildAndDump(in, out, {Type::KV_INLINE, key_len, val_len}, retry,
-					 [](const PackView& index, const DataReaders& in, IDataWriter& out)->BuildStatus {
-							 return FillInlineKeyValue(index, in, out);
-						 }, force_extra_mem);
+					 FillInlineKeyValue, force_extra_mem);
 }
 
 BuildStatus BuildDict(const DataReaders& in, IDataWriter& out, Retry retry) {
@@ -1173,9 +1129,7 @@ static BuildStatus BuildDictWithVariedValue(const DataReaders& in, IDataWriter& 
 		return BUILD_STATUS_BAD_INPUT;
 	}
 	return BuildAndDump(in, out, {Type::KV_SEPARATED, key_len, OFFSET_FIELD_SIZE}, retry,
-						[](const PackView& index, const DataReaders& in, IDataWriter& out)->BuildStatus {
-							return FillSeparatedKeyValue(index, in, out);
-						}, force_extra_mem);
+						FillSeparatedKeyValue, force_extra_mem);
 }
 
 BuildStatus BuildDictWithVariedValue(const DataReaders& in, IDataWriter& out, Retry retry) {

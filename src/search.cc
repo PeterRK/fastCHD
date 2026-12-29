@@ -106,11 +106,6 @@ uint64_t CalcPos(const PackView& index, const uint8_t* key, uint8_t key_len) {
 	return CalcPos(Calc2(Calc1(index, key, key_len)));
 }
 
-#ifndef CACHE_BLOCK_SIZE
-#define CACHE_BLOCK_SIZE 64U
-#endif
-static_assert(CACHE_BLOCK_SIZE >= 64U && (CACHE_BLOCK_SIZE&(CACHE_BLOCK_SIZE-1)) == 0);
-
 static FORCE_INLINE Step3 Process3(const PackView& pack, const Step2& in, bool fetch_val=false) {
 	// A clear bit rules out a match before rank calculation and record prefetch.
 	const auto& section = in.seg->sections[in.section];
